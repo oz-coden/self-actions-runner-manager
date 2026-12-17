@@ -67,3 +67,14 @@ gcloud run services update sarm --project="$PROJECT" --region=us-central1 --upda
 ## テスト
 
 Node.js 24 で node --test auto/test.mjs を実行します。外部APIはモックで検証します。
+
+## リポジトリ単位の Webhook を使用する場合
+
+App 側の Webhook を無効のままにして、対象リポジトリから直接 workflow_job を購読できます。GitHub App のインストールと権限は従来どおり必要です。両方式の同時使用は避けてください。Cloud Run にこの版を配備した後、対象リポジトリの管理者として gh にログインして実行します。
+
+~~~bash
+python3 auto/configure_hook.py --repository-hook --app-id "$APP_ID" --slug "$APP_SLUG" \
+  --project "$PROJECT" --repo "$TARGET" --key "$PEM" --apply
+~~~
+
+APP_SLUG は GitHub App の登録URL末尾の名前です。--apply を省くと設定を書き込みません。初回は作成、再実行時は同一URLで workflow_job のみを購読するフックの署名鍵と設定を更新します。対象リポジトリの Settings → Webhooks で ping の HTTP 204 を確認してください。App の購読が False でも問題ありません。リポジトリの配信に installation が含まれない場合は、App の JWT で対象リポジトリのインストールIDを取得します。

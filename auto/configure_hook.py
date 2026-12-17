@@ -38,6 +38,45 @@ def token(app_id, key):
     return (message + b"." + encode(signature)).decode()
 
 
+def repository_hook(args, headers, desired, secret):
+    root = "/repos/" + args.repo
+    installation = request("api.github.com", root + "/installation", headers)
+    if installation.get("app_id") != args.app_id or installation.get("suspended_at"):
+        raise SystemExit("Check the GitHub App installation on the target repository")
+    print("GitHub App installation verified")
+    auth = subprocess.check_output(["gh", "auth", "token", "--hostname", "github.com"],
+                                   text=True).strip()
+    user = dict(headers, Authorization="Bearer " + auth)
+    repo = request("api.github.com", root, user)
+    if not repo["private"] or not repo["permissions"]["admin"]:
+        raise SystemExit("Private repository and administrator required")
+    path = root + "/hooks"
+    existing = request("api.github.com", path + "?per_page=100", user)
+    matches = [h for h in existing if h["config"].get("url") == desired["url"]]
+    if len(existing) >= 100 or len(matches) > 1:
+        raise SystemExit("Review hook list manually")
+    if matches and matches[0]["events"] != ["workflow_job"]:
+        raise SystemExit("Existing hook has other subscriptions. No changes made.")
+    if not args.apply:
+        print("Repository preflight OK. Use --apply to register.")
+        return
+    config = dict(desired, secret=secret.decode())
+    data = dict(config=config, active=True, events=["workflow_job"])
+    if matches:
+        path += "/" + str(matches[0]["id"])
+        request("api.github.com", path, user, "PATCH", json.dumps(data).encode())
+    else:
+        added = request("api.github.com", path, user, "POST",
+                        json.dumps(dict(data, name="web")).encode(), 201)
+        path += "/" + str(added["id"])
+    saved = request("api.github.com", path, user)
+    if (not saved["active"] or saved["events"] != ["workflow_job"] or
+            not all(str(saved["config"].get(k)) == v for k, v in desired.items())):
+        raise SystemExit("Review repository webhook settings")
+    request("api.github.com", path + "/pings", user, "POST", b"{}", 204)
+    print("Repository webhook verified. Ping requested. Check Recent Deliveries.")
+
+
 def configure(args):
     raw = subprocess.check_output([
         "gcloud", "run", "services", "describe", "sarm", "--region=us-central1",
@@ -68,6 +107,8 @@ def configure(args):
     print("Signed local ping: HTTP 204")
     path = "/app/hook/config"
     desired = dict(url=url + "/github", content_type="json", insecure_ssl="0")
+    if args.repository_hook:
+        return repository_hook(args, headers, desired, secret)
     old = request("api.github.com", path, headers)
     if old.get("url") and old["url"].rstrip("/") != desired["url"]:
         raise SystemExit("Different existing webhook URL. No changes made.")
@@ -90,5 +131,6 @@ if __name__ == "__main__":
     parser.add_argument("--repo", required=True)
     parser.add_argument("--key", type=Path, required=True)
     parser.add_argument("--hook-file", type=Path, default=Path.home()/".sarm-hook")
+    parser.add_argument("--repository-hook", action="store_true")
     parser.add_argument("--apply", action="store_true")
     configure(parser.parse_args())

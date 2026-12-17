@@ -87,3 +87,10 @@ test('Discord is optional and fails independently without sharing payloads',asyn
   assert.deepEqual(body.allowed_mentions.parse,[])
   assert(!body.content.includes(url))
 })
+test('repository deliveries resolve installation later and retain scope checks',()=>{
+  const payload={...event,installation:undefined}
+  assert.equal(select(payload,repo.full_name).repoId,repo.id)
+  assert.equal(select(payload,repo.full_name).install,undefined)
+  assert.equal(select(payload,'someone/else'),null)
+  assert.equal(select({...event,installation:{id:'invalid'}},repo.full_name),null)
+})

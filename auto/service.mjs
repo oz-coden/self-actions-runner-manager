@@ -14,10 +14,10 @@ export function valid(key, body, signature) {
 export function select(event, target) {
   const {repository: repo, installation, workflow_job: job, action} = event
   if (!['queued', 'in_progress', 'completed'].includes(action) || repo?.private !== true ||
-      repo.full_name !== target || !numeric(repo.id) || !numeric(installation?.id) ||
+      repo.full_name !== target || !numeric(repo.id) || (installation != null && !numeric(installation.id)) ||
       !numeric(job?.id) || !numeric(job.run_id) || job.name !== 'pilot' ||
       !job.labels?.some(x => /^sarm-[0-9]+-[0-9]+$/.test(x))) return null
-  return {action, repoId: repo.id, install: installation.id, jobId: job.id, runId: job.run_id}
+  return {action, repoId: repo.id, install: installation?.id, jobId: job.id, runId: job.run_id}
 }
 
 export function allowed(task, repo, run, job, head) {
@@ -55,8 +55,11 @@ async function github(t) {
     encode({iat:now-60,exp:now+480,iss:env.APP_ID})
   const signature = createSign('RSA-SHA256').update(input).sign(readFileSync('/keys/app.pem'),'base64url')
   const base = 'https://api.github.com'
-  const {token} = await request(base + '/app/installations/' + t.install + '/access_tokens',
-    input + '.' + signature, 'POST', {repository_ids:[t.repoId]})
+  const jwt = input + '.' + signature
+  const id = t.install ?? (await request(base + '/repos/' + env.TARGET + '/installation', jwt)).id
+  if (!numeric(id)) throw Error('Missing installation')
+  const {token} = await request(base + '/app/installations/' + id + '/access_tokens',
+    jwt, 'POST', {repository_ids:[t.repoId]})
   return (path, method, body) => request(base + '/repos/' + env.TARGET + path, token, method, body)
 }
 
