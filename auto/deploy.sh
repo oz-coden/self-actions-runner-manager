@@ -53,7 +53,7 @@ mkdir "$tmp/source"
 cp Dockerfile service.mjs ../boot.sh "$tmp/source/"
 gc run deploy sarm --source="$tmp/source" --region="$REGION" --service-account="$sa" \
   --allow-unauthenticated --min-instances=0 --max-instances=1 --concurrency=8 --timeout=120 \
-  --set-env-vars="PROJECT=$PROJECT,REGION=$REGION,ZONE=$ZONE,APP_ID=$APP_ID,TARGET=$TARGET,MAX_RUNNERS=${MAX_RUNNERS:-1},STOP_AT=$STOP_AT,ENABLED=false" \
+  --update-env-vars="PROJECT=$PROJECT,REGION=$REGION,ZONE=$ZONE,APP_ID=$APP_ID,TARGET=$TARGET,MAX_RUNNERS=${MAX_RUNNERS:-1},STOP_AT=$STOP_AT,ENABLED=false" \
   --update-secrets="/keys/app.pem=sarm-app:latest,HOOK_KEY=sarm-hook:latest,TASK_KEY=sarm-task:latest"
 url=$(gc run services describe sarm --region="$REGION" --format='value(status.url)')
 [[ $url == https://*.run.app ]]

@@ -26,7 +26,7 @@ test('ignore other repositories and workflow events',()=>{
   assert(!select({...event,action:'waiting'},repo.full_name))
   assert(!select({...event,repository:{...repo,private:false}},repo.full_name))
 })
-async function trial({j=job,r=run,task=t,active=[],vm=null,on=true,limit=1}={}) {
+async function trial({j=job,r=run,task=t,active=[],vm=null,on=true,limit=1,guard}={}) {
   const writes=[]
   const gh=async (p,method)=>{
     if(method==='POST') {writes.push('jit'); return {encoded_jit_config:'test'}}
@@ -38,7 +38,7 @@ async function trial({j=job,r=run,task=t,active=[],vm=null,on=true,limit=1}={}) 
     if(m==='POST'||m==='DELETE') writes.push(body||m)
     return p.includes('?')?{items:active}:vm
   }
-  await processJob(task,gh,gce,async()=>'script',on,async name=>writes.push(name),limit)
+  await processJob(task,gh,gce,async()=>'script',on,async name=>writes.push(name),limit,guard)
   return writes
 }
 test('only a current trusted job can create a bounded VM',async()=>{
@@ -117,4 +117,41 @@ test('a second slot requires opt-in and a third is deferred',async()=>{
   assert.equal((await trial({active,limit:2}))[0],'jit')
   await assert.rejects(trial({active:[...active,...active],limit:2}),/busy/)
   await assert.rejects(trial({active,limit:3}),/busy/)
+})
+
+import {reserve} from './service.mjs'
+test('JST month boundary, concurrent slot contention and failure closed',async()=>{
+  const slots = new Set()
+  const storage = async (url,token,method,body,extra)=>{
+    const params = new URL(url).searchParams
+    if (!method) return {items:[...slots].filter(n=>n.startsWith(params.get('prefix'))).map(name=>({name}))}
+    assert.equal(params.get('ifGenerationMatch'),'0')
+    assert.deepEqual(extra,[412])
+    const name=params.get('name')
+    if(slots.has(name)) return null
+    slots.add(name)
+    return {name}
+  }
+  const jan=Date.parse('2027-01-31T14:59:59Z')
+  const attempt=ms=>reserve('token','test-bucket','2','vm',ms,storage)
+  const results=await Promise.all([attempt(jan),attempt(jan),attempt(jan)])
+  assert.equal(results.filter(Boolean).length,2)
+  assert(!await attempt(jan))
+  assert(await attempt(jan+1000))
+  assert(slots.has('2027-02/1'))
+  await assert.rejects(reserve('token','test-bucket','0','vm',jan,storage))
+  await assert.rejects(reserve('token','test-bucket','2','vm',jan,async()=>{throw Error('denied')}))
+})
+test('recheck does not delete an active VM, but removes one after a missed completion',async()=>{
+  const task={...t,action:'recheck'}
+  const vm={labels:{purpose:'sarm-auto'}}
+  assert.deepEqual(await trial({task,vm,on:false,j:{...job,status:'in_progress'}}),[])
+  assert.deepEqual(await trial({task,vm,on:false,j:{...job,status:'completed'}}),['DELETE'])
+})
+test('no JIT registration or creation when denied; no reservation for duplicate jobs',async()=>{
+  let calls=0
+  const guard=async()=>{calls++;return false}
+  assert.deepEqual(await trial({guard}),[])
+  assert.deepEqual(await trial({guard,active:[{name:'sarm-auto-2-4'}]}),[])
+  assert.equal(calls,1)
 })

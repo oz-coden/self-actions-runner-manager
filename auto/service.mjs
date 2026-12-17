@@ -125,7 +125,27 @@ export async function notifyStart(name, url=env.DISCORD_WEBHOOK_URL, send=fetch)
   return 'notification-failed'
 }
 
-export async function processJob(t, gh, gce, getScript, enabled, notify=notifyStart, limit=1) {
+// Immutable numbered slots. A failed launch still consumes a slot.
+export async function reserve(token, bucket, cap, name, now=Date.now(), api=request) {
+  if (!bucket && !cap) return true
+  if (!/^[a-z0-9-]{3,63}$/.test(bucket || '') || !/^[1-9][0-9]{0,2}$/.test(cap || ''))
+    throw Error('Invalid launch budget')
+  const prefix = new Date(now + 9*3600000).toISOString().slice(0,7) + '/'
+  const base = 'https://storage.googleapis.com/storage/v1/b/' + bucket + '/o'
+  const list = await api(base+'?prefix='+encodeURIComponent(prefix)+'&fields=items(name),nextPageToken', token)
+  if (list.nextPageToken) throw Error('Unexpected ledger pagination')
+  const used = new Set((list.items || []).map(item => item.name))
+  for (let i=1; i<=Number(cap); i++) {
+    const slot = prefix + i
+    if (used.has(slot)) continue
+    const url = base.replace('/storage/', '/upload/storage/') +
+      '?uploadType=media&ifGenerationMatch=0&name=' + encodeURIComponent(slot)
+    if (await api(url,token,'POST',{name,at:now},[412])) return true
+  }
+  return false
+}
+
+export async function processJob(t, gh, gce, getScript, enabled, notify=notifyStart, limit=1, guard=async()=>true) {
   const name = 'sarm-auto-' + t.repoId + '-' + t.jobId
   const path = '/instances/' + name
   const job = await gh('/actions/jobs/' + t.jobId)
@@ -134,7 +154,8 @@ export async function processJob(t, gh, gce, getScript, enabled, notify=notifySt
     if (job.runner_name !== name || !['in_progress','completed'].includes(job.status)) return 'ignored'
     return notify(name)
   }
-  if (t.action === 'completed') {
+  if (t.action === 'completed' || t.action === 'recheck') {
+    if (t.action === 'recheck' && job.status !== 'completed') return 'still-active'
     if (job.status !== 'completed') throw Error('Completion not visible yet')
     const vm = await gce(path, 'GET', undefined, [404])
     if (vm?.labels?.purpose !== 'sarm-auto') return 'absent'
@@ -150,20 +171,22 @@ export async function processJob(t, gh, gce, getScript, enabled, notify=notifySt
   if (![1,2].includes(limit) || (active.items?.length ?? 0) >= limit) throw Error('Runner slot busy')
   const script = await getScript()
   if ((await gh('/actions/jobs/' + t.jobId)).status !== 'queued') return 'skipped'
+  if (!await guard(name)) return 'launch-limit'
   const jit = await gh('/actions/runners/generate-jitconfig','POST',{
     name,runner_group_id:1,work_folder:'_work',labels:['self-hosted','linux','x64',policy(job,run).label]})
   await gce('/instances','POST',machine(name,env.ZONE,jit.encoded_jit_config,script))
   return 'create-requested'
 }
 
-async function enqueue(t) {
+async function enqueue(t, delay=0) {
   const queue = 'projects/'+env.PROJECT+'/locations/'+env.REGION+'/queues/sarm'
   const timestamp = Date.now()
   const data = JSON.stringify({...t,timestamp})
-  const task = {name:queue+'/tasks/job-'+t.repoId+'-'+t.jobId+'-'+t.action,
+  const task = {name:queue+'/tasks/job-'+t.repoId+'-'+t.jobId+'-'+t.action+(delay ? '-'+delay : ''),
     httpRequest:{httpMethod:'POST',url:env.SERVICE_URL+'/task',
       headers:{'Content-Type':'application/json','X-Sarm':mac(env.TASK_KEY,data)},
       body:Buffer.from(data).toString('base64')}}
+  if (delay) task.scheduleTime = new Date(timestamp + delay*1000).toISOString()
   await request('https://cloudtasks.googleapis.com/v2/'+queue+'/tasks',await googleToken(),
     'POST',{task},[409])
 }
@@ -195,7 +218,12 @@ export async function handle(req) {
   const gce = (path,...args) => request(root+path,token,...args)
   const until = Date.parse(env.STOP_AT)
   const enabled = env.ENABLED === 'true' && Date.now()+1800000 < until
-  const result = await processJob(t,await github(t),gce,startup,enabled,notifyStart,env.MAX_RUNNERS === '2' ? 2 : 1)
+  const guard = async name => {
+    if (!await reserve(token,env.LEDGER_BUCKET,env.MONTHLY_STARTS,name)) return false
+    await Promise.all([180,600,1200].map(delay=>enqueue({...t,action:'recheck'},delay)))
+    return Date.now()+1800000 < until
+  }
+  const result = await processJob(t,await github(t),gce,startup,enabled,notifyStart,env.MAX_RUNNERS === '2' ? 2 : 1,guard)
   console.log(JSON.stringify({job:t.jobId,result}))
   return 204
 }
