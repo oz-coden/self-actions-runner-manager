@@ -1,0 +1,69 @@
+# 手動ジョブを起点とする自動起動
+
+Cloud Shell の常駐監視を使わず、GitHub Actions の Runner pilot を手動実行したときに VM を用意します。マネージャーの配備先は us-central1、VM は us-central1-a です。既存の単発版と同時には動かさないでください。
+
+## 仕組みと制限
+
+1. Cloud Run の /github で GitHub の署名を照合し、指定した非公開リポジトリの pilot ジョブを受け付けます。Cloud Tasks には識別子と時刻だけを渡します。別の鍵で /task を認証します。
+2. ジョブIDとイベント種別からタスク名を決め、キューで重複を抑えます。GitHub App で状態、実行元、既定ブランチの最新コミット、実行回数とラベルを検証します。対象は .github/workflows/runner-pilot.yml の workflow_dispatch のみです。
+3. 1ゾーン、同時1台を想定し、キューの配信を直列化します。ジョブごとに同じVM名を使用し、他のVMがあれば再試行します。厳密な分散ロックや課金上限ではありません。同時実行を避けてください。
+4. 実行開始の通知は任意です。完了時は管理ラベルを確認して削除を要求します。通知欠落や処理障害に備え、VMとブートディスクは30分で自動削除する設定です。常設の回収用Schedulerは不要です。
+
+## 初回準備
+
+対象リポジトリには親ディレクトリの runner-pilot.yml を配置します。全ワークフローと書き込み者を信頼できる非公開リポジトリだけで使ってください。ランナーラベルはアクセス制御の境界ではありません。
+
+[GitHub App 作成画面](https://github.com/settings/apps/new) で所有者専用の新しい App を作ります。Homepage URL は管理ツールのリポジトリURLを指定できます。Webhook はいったん無効にします。Repository permissions は Actions と Contents を Read-only、Administration を Read and write にします。Metadata は自動付与です。OAuth コールバックは不要です。App ID を控え、秘密鍵を生成し、対象の1リポジトリだけにインストールします。
+
+GCP の専用プロジェクトを使用してください。VM作成・削除・メタデータ操作を含むカスタムロールをプロジェクト単位で付与します。機密性の高い既存VMとは分離してください。既定ネットワーク、外向きHTTPSと外部IPが必要です。デプロイにはAPI有効化、IAM変更、Cloud Runソースビルド、公開エンドポイント作成等の権限が必要です。ビルド用アカウントには Cloud Run Builder 相当の権限が必要です。既存の sarm 関連リソースがあるプロジェクトでは名前の衝突を確認してください。
+
+Cloud Shell に秘密鍵をアップロードし、リポジトリ外の場所を指定します。シェルのトレースは無効にしてください。作業はリポジトリのルートで行います。
+
+~~~bash
+export PROJECT=your-project-id TARGET=owner/private-repository
+export APP_ID=123456 PEM="$HOME/your-app.pem"
+export STOP_AT="$(date -u -d '+2 hours' +%FT%TZ)"
+export HOOK_FILE="$HOME/.sarm-hook"
+umask 077
+chmod 600 "$PEM"
+if [ ! -e "$HOOK_FILE" ]; then openssl rand -hex 32 | tr -d '\n' > "$HOOK_FILE"; fi
+bash auto/deploy.sh
+~~~
+
+API、サービスアカウント、IAM、Secret Manager、Cloud Tasks、Cloud Run を設定します。ソースビルドに送るファイルは Dockerfile、service.mjs、boot.sh のみです。既存鍵は再配備時に上書きしません。ランナー起動は毎回無効で配備されます。ビルド、イメージ保管、秘密情報、ログ、HTTPリクエストなどに料金が生じ得ます。
+
+## 接続と起動
+
+GitHub App の設定で Webhook を有効にし、表示された /github で終わる URL と HOOK_FILE の中身を Secret に指定します。秘密はローカルでのみ確認し、画面共有やチャットに出さないでください。Subscribe to events で Workflow job を選び保存します。Advanced の Recent Deliveries で ping の 204 を確認します。ping は署名の確認だけで、実際の起動を保証しません。
+
+設定を確認した後に、以下でVM作成を許可します。期限は起動の許可期限で、残り30分以内には新規作成しません。
+
+~~~bash
+gcloud run services update sarm --project="$PROJECT" --region=us-central1 --update-env-vars=ENABLED=true
+~~~
+
+対象リポジトリで Runner pilot を既定ブランチから1回実行します。Cloud Run のログ、GitHub Actions のランナー名、ジョブ完了後のVM・ディスク消滅を照合してください。ログの create-requested は作成要求の受理のみを意味します。在庫切れ等の非同期エラーは Compute Engine のオペレーションで確認します。ジョブが開始しない場合はキャンセルし、オフラインの登録と残存リソースを確認してください。GitHubからの配信失敗は Advanced から再送できます。キュー再試行は有限です。
+
+~~~bash
+gcloud run services logs read sarm --region=us-central1 --project="$PROJECT" --limit=20
+gcloud compute instances list --project="$PROJECT" --filter=labels.purpose=sarm-auto
+gcloud compute disks list --project="$PROJECT"
+~~~
+
+## Discord（任意）
+
+配備後に bash auto/discord.sh を実行し、Discord チャンネルの Webhook URL を非表示プロンプトに貼り付けます。Secret Manager の sarm-discord を Cloud Run の DISCORD_WEBHOOK_URL に割り当てます。URLはVMやCloud Tasksに渡しません。標準形式の discord.com URL に対応します。
+
+in_progress を受け、GitHub API 上のランナー名が一致した場合にジョブ開始とランナー名だけを送信します。API応答や認証情報、リポジトリ名、ジョブの出力は送りません。通知失敗はジョブを中断せず、通知の再送保証はありません。bash auto/discord.sh off で連携を解除できます。古いバージョンの秘密は別途無効化してください。
+
+## 停止
+
+~~~bash
+gcloud run services update sarm --project="$PROJECT" --region=us-central1 --update-env-vars=ENABLED=false
+~~~
+
+既存VMの完了処理は継続します。完全撤去時は完了確認後に App の Webhook とインストールを解除し、Cloud Run サービス、キュー、専用の鍵、IAM、ビルドイメージを確認のうえ削除してください。期限だけではこれらは削除されません。
+
+## テスト
+
+Node.js 24 で node --test auto/test.mjs を実行します。外部APIはモックで検証します。

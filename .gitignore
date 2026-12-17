@@ -5,3 +5,6 @@ __pycache__/
 *.key
 *.json
 .venv/
+*.p8
+*.pem.*
+.sarm-*

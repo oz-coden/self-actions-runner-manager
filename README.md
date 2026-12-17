@@ -1,5 +1,7 @@
 # self-actions-runner-manager
 
+[Webhook 自動起動版の設定](auto/README.md) — Cloud Run と Cloud Tasks を使用。Discord の開始通知は任意です。以下は端末で監視する単発版です。
+
 GitHub Actions の手動ジョブを検出し、使い捨てのセルフホストランナーを1台だけ起動する Python 製の試作ツールです。管理用コードと実行先を分け、実行先には信頼できる管理者だけが書き込める非公開リポジトリを使用します。
 
 ## 動作

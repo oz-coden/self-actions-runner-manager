@@ -1,0 +1,89 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {select, valid, mac, processJob, handle, notifyStart} from './service.mjs'
+import {Readable} from 'node:stream'
+
+const repo = {id:2, private:true, full_name:'owner/example',default_branch:'trunk'}
+const run = {id:3,run_attempt:2,event:'workflow_dispatch',head_branch:'trunk',head_sha:'abc',
+  head_repository:{id:2},path:'.github/workflows/runner-pilot.yml'}
+const job = {id:4,run_id:3,status:'queued',labels:['sarm-3-2'],head_sha:'abc',name:'pilot'}
+const event = {repository:repo,workflow_job:job,installation:{id:1},action:'queued'}
+const t = select(event, repo.full_name)
+test('signature requires exact bytes',()=>{
+  assert(valid('a','data',mac('a','data')))
+  assert(!valid('a','tampered',mac('a','data')))
+  assert(!valid('a','data',undefined))
+})
+test('public endpoints reject unauthenticated calls',async()=>{
+  for(const url of ['/github','/task']){
+    const req=Object.assign(Readable.from([Buffer.from('{}')]),{url,method:'POST',headers:{}})
+    assert.equal(await handle(req),401)
+  }
+})
+test('ignore other repositories and workflow events',()=>{
+  assert(t)
+  assert(!select(event,'other/example'))
+  assert(!select({...event,action:'waiting'},repo.full_name))
+  assert(!select({...event,repository:{...repo,private:false}},repo.full_name))
+})
+async function trial({j=job,r=run,task=t,active=[],vm=null,on=true}={}) {
+  const writes=[]
+  const gh=async (p,method)=>{
+    if(method==='POST') {writes.push('jit'); return {encoded_jit_config:'test'}}
+    if(!p) return repo
+    if(p.includes('/commits')) return {sha:'abc'}
+    return p.includes('/runs') ? r : j
+  }
+  const gce=async(p,m,body)=>{
+    if(m==='POST'||m==='DELETE') writes.push(body||m)
+    return p.includes('?')?{items:active}:vm
+  }
+  await processJob(task,gh,gce,async()=>'script',on,async name=>writes.push(name))
+  return writes
+}
+test('only a current trusted job can create a bounded VM',async()=>{
+  const [jit,vm]=await trial()
+  assert.equal(jit,'jit')
+  assert.equal(vm.name,'sarm-auto-2-4')
+  assert.deepEqual(vm.serviceAccounts,[])
+  assert.equal(vm.scheduling.maxRunDuration.seconds,'1800')
+  assert.equal(vm.scheduling.instanceTerminationAction,'DELETE')
+  assert(vm.disks[0].autoDelete)
+})
+test('reject stale refs, PRs, wrong labels, cancelled jobs and disabled provisioning',async()=>{
+  for(const opt of [{on:false},{j:{...job,status:'completed'}},{j:{...job,labels:['sarm-3-1']}},
+    {r:{...run,event:'pull_request'}},{r:{...run,head_sha:'old'}},{r:{...run,path:'other.yml'}},
+    {r:{...run,head_repository:{id:7}}},{r:{...run,head_branch:'other'}}])
+    assert.deepEqual(await trial(opt),[])
+})
+test('deduplicate or defer when occupied',async()=>{
+  assert.deepEqual(await trial({active:[{name:'sarm-auto-2-4'}]}),[])
+  await assert.rejects(trial({active:[{name:'other'}]}),/busy/)
+})
+test('completed jobs clean only managed VMs, even when disabled',async()=>{
+  const opt={on:false,task:{...t,action:'completed'},j:{...job,status:'completed'}}
+  assert.deepEqual(await trial({...opt,vm:{labels:{purpose:'sarm-auto'}}}),['DELETE'])
+  assert.deepEqual(await trial({...opt,vm:{labels:{purpose:'other'}}}),[])
+  assert.deepEqual(await trial(opt),[])
+})
+test('only notify when the assigned runner starts, including delayed delivery',async()=>{
+  const task={...t,action:'in_progress'}
+  for(const status of ['in_progress','completed']){
+    const j={...job,status,runner_name:'sarm-auto-2-4'}
+    assert.deepEqual(await trial({task,j}),['sarm-auto-2-4'])
+    assert.deepEqual(await trial({task,j:{...j,runner_name:'other'}}),[])
+  }
+})
+test('Discord is optional and fails independently without sharing payloads',async()=>{
+  const url='https://discord.com/api/webhooks/123/example'
+  assert.equal(await notifyStart('test',''),'notifications-disabled')
+  assert.equal(await notifyStart('test','https://example.org'),'notification-failed')
+  assert.equal(await notifyStart('test',url,async()=>{throw Error('offline')}),'notification-failed')
+  let body
+  assert.equal(await notifyStart('test',url,async(_,opts)=>{
+    body=JSON.parse(opts.body)
+    return {ok:true}
+  }),'notified')
+  assert.deepEqual(body.allowed_mentions.parse,[])
+  assert(!body.content.includes(url))
+})
