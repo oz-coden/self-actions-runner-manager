@@ -11,22 +11,36 @@ export function valid(key, body, signature) {
     timingSafeEqual(Buffer.from(mac(key, body)), Buffer.from(signature)))
 }
 
+function listed(target, name) {
+  return typeof name === 'string' && /^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(name)
+    && target?.split(';').includes(name)
+}
+
+function policy(job, run) {
+  const base = 'sarm-' + run.id + '-' + run.run_attempt
+  if (job.name === 'pilot') return {file:'runner-pilot.yml',label:base}
+  if (/^sarm-node-(24|26)$/.test(job.name))
+    return {file:'runner-check.yml',label:base + '-' + job.name.slice(5)}
+  return null
+}
+
 export function select(event, target) {
   const {repository: repo, installation, workflow_job: job, action} = event
   if (!['queued', 'in_progress', 'completed'].includes(action) || repo?.private !== true ||
-      repo.full_name !== target || !numeric(repo.id) || (installation != null && !numeric(installation.id)) ||
-      !numeric(job?.id) || !numeric(job.run_id) || job.name !== 'pilot' ||
-      !job.labels?.some(x => /^sarm-[0-9]+-[0-9]+$/.test(x))) return null
-  return {action, repoId: repo.id, install: installation?.id, jobId: job.id, runId: job.run_id}
+      !listed(target, repo.full_name) || !numeric(repo.id) || (installation != null && !numeric(installation.id)) ||
+      !numeric(job?.id) || !numeric(job.run_id) || !policy(job,{}) ||
+      !job.labels?.some(x => /^sarm-[0-9]+-[0-9]+(-node-(24|26))?$/.test(x))) return null
+  return {action, target:repo.full_name, repoId: repo.id, install: installation?.id, jobId: job.id, runId: job.run_id}
 }
 
 export function allowed(task, repo, run, job, head) {
-  return repo.private === true && repo.id === task.repoId && run.id === task.runId &&
-    run.path === '.github/workflows/runner-pilot.yml' && run.event === 'workflow_dispatch' &&
+  const rule = policy(job,run)
+  return !!rule && repo.full_name === task.target && repo.private === true && repo.id === task.repoId && run.id === task.runId &&
+    run.path === '.github/workflows/' + rule.file && run.event === 'workflow_dispatch' &&
     run.head_repository?.id === repo.id && run.head_branch === repo.default_branch &&
     run.head_sha === head && job.head_sha === head && job.id === task.jobId &&
-    job.run_id === run.id && job.name === 'pilot' && job.status === 'queued' &&
-    job.labels.includes('sarm-' + run.id + '-' + run.run_attempt)
+    job.run_id === run.id && job.status === 'queued' &&
+    job.labels.includes(rule.label)
 }
 
 async function request(url, token, method = 'GET', body, extra = []) {
@@ -56,11 +70,11 @@ async function github(t) {
   const signature = createSign('RSA-SHA256').update(input).sign(readFileSync('/keys/app.pem'),'base64url')
   const base = 'https://api.github.com'
   const jwt = input + '.' + signature
-  const id = t.install ?? (await request(base + '/repos/' + env.TARGET + '/installation', jwt)).id
+  const id = t.install ?? (await request(base + '/repos/' + t.target + '/installation', jwt)).id
   if (!numeric(id)) throw Error('Missing installation')
   const {token} = await request(base + '/app/installations/' + id + '/access_tokens',
     jwt, 'POST', {repository_ids:[t.repoId]})
-  return (path, method, body) => request(base + '/repos/' + env.TARGET + path, token, method, body)
+  return (path, method, body) => request(base + '/repos/' + t.target + path, token, method, body)
 }
 
 export function machine(name, zone, config, script) {
@@ -111,7 +125,7 @@ export async function notifyStart(name, url=env.DISCORD_WEBHOOK_URL, send=fetch)
   return 'notification-failed'
 }
 
-export async function processJob(t, gh, gce, getScript, enabled, notify=notifyStart) {
+export async function processJob(t, gh, gce, getScript, enabled, notify=notifyStart, limit=1) {
   const name = 'sarm-auto-' + t.repoId + '-' + t.jobId
   const path = '/instances/' + name
   const job = await gh('/actions/jobs/' + t.jobId)
@@ -133,11 +147,11 @@ export async function processJob(t, gh, gce, getScript, enabled, notify=notifySt
   if (!allowed(t,repo,run,job,head.sha)) return 'rejected'
   const active = await gce('/instances?filter=' + encodeURIComponent('labels.purpose = sarm-auto'))
   if (active.items?.some(vm => vm.name === name)) return 'duplicate'
-  if (active.items?.length) throw Error('Runner slot busy')
+  if (![1,2].includes(limit) || (active.items?.length ?? 0) >= limit) throw Error('Runner slot busy')
   const script = await getScript()
   if ((await gh('/actions/jobs/' + t.jobId)).status !== 'queued') return 'skipped'
   const jit = await gh('/actions/runners/generate-jitconfig','POST',{
-    name,runner_group_id:1,work_folder:'_work',labels:['self-hosted','linux','x64','sarm-'+run.id+'-'+run.run_attempt]})
+    name,runner_group_id:1,work_folder:'_work',labels:['self-hosted','linux','x64',policy(job,run).label]})
   await gce('/instances','POST',machine(name,env.ZONE,jit.encoded_jit_config,script))
   return 'create-requested'
 }
@@ -172,13 +186,16 @@ export async function handle(req) {
   }
   if (!valid(env.TASK_KEY,data,req.headers['x-sarm'])) return 401
   const t = JSON.parse(data)
+  // Tasks signed by a single-target deployment can finish after an upgrade.
+  t.target ??= env.TARGET
+  if (!listed(env.TARGET,t.target)) return 204
   if (Date.now()-t.timestamp > 1800000) return 204
   const token = await googleToken()
   const root = 'https://compute.googleapis.com/compute/v1/projects/'+env.PROJECT+'/zones/'+env.ZONE
   const gce = (path,...args) => request(root+path,token,...args)
   const until = Date.parse(env.STOP_AT)
   const enabled = env.ENABLED === 'true' && Date.now()+1800000 < until
-  const result = await processJob(t,await github(t),gce,startup,enabled)
+  const result = await processJob(t,await github(t),gce,startup,enabled,notifyStart,env.MAX_RUNNERS === '2' ? 2 : 1)
   console.log(JSON.stringify({job:t.jobId,result}))
   return 204
 }

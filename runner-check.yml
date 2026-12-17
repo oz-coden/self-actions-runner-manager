@@ -1,0 +1,23 @@
+name: Runner check
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  check:
+    name: sarm-node-${{ matrix.node }}
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24, 26]
+    runs-on: [self-hosted, linux, x64, "sarm-${{ github.run_id }}-${{ github.run_attempt }}-node-${{ matrix.node }}"]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npm run check

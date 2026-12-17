@@ -6,7 +6,11 @@ cd "$(dirname "$0")"
 : "${PEM:?Absolute path to GitHub App key}" "${HOOK_FILE:?Path to webhook secret}" "${STOP_AT:?ISO 8601 deadline required}"
 REGION=us-central1
 ZONE=us-central1-a
-[[ $APP_ID =~ ^[0-9]+$ && $TARGET =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$ ]]
+[[ $APP_ID =~ ^[0-9]+$ && ${MAX_RUNNERS:-1} =~ ^[12]$ ]]
+IFS=';' read -ra targets <<< "$TARGET"
+for item in "${targets[@]}"; do
+  [[ $item =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$ ]]
+done
 [[ $PROJECT =~ ^[a-z][a-z0-9-]+$ && $STOP_AT =~ ^[0-9T:+Z-]+$ ]]
 [[ $(date -d "$STOP_AT" +%s) -gt $(($(date +%s)+1800)) ]]
 openssl rsa -in "$PEM" -check -noout >/dev/null
@@ -49,7 +53,7 @@ mkdir "$tmp/source"
 cp Dockerfile service.mjs ../boot.sh "$tmp/source/"
 gc run deploy sarm --source="$tmp/source" --region="$REGION" --service-account="$sa" \
   --allow-unauthenticated --min-instances=0 --max-instances=1 --concurrency=8 --timeout=120 \
-  --set-env-vars="PROJECT=$PROJECT,REGION=$REGION,ZONE=$ZONE,APP_ID=$APP_ID,TARGET=$TARGET,STOP_AT=$STOP_AT,ENABLED=false" \
+  --set-env-vars="PROJECT=$PROJECT,REGION=$REGION,ZONE=$ZONE,APP_ID=$APP_ID,TARGET=$TARGET,MAX_RUNNERS=${MAX_RUNNERS:-1},STOP_AT=$STOP_AT,ENABLED=false" \
   --update-secrets="/keys/app.pem=sarm-app:latest,HOOK_KEY=sarm-hook:latest,TASK_KEY=sarm-task:latest"
 url=$(gc run services describe sarm --region="$REGION" --format='value(status.url)')
 [[ $url == https://*.run.app ]]

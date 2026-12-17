@@ -84,7 +84,7 @@ def configure(args):
     service = json.loads(raw)
     container = service["spec"]["template"]["spec"]["containers"][0]
     values = {v["name"]: v.get("value") for v in container["env"]}
-    if values.get("APP_ID") != str(args.app_id) or values.get("TARGET") != args.repo:
+    if values.get("APP_ID") != str(args.app_id) or args.repo not in values.get("TARGET", "").split(";"):
         raise SystemExit("Cloud Run APP_ID or TARGET mismatch")
     url = service["status"]["url"].rstrip("/")
     if not re.fullmatch(r"https://[a-z0-9.-]+[.]run[.]app", url) or values.get("SERVICE_URL") != url:

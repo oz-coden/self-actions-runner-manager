@@ -5,8 +5,8 @@ Cloud Shell の常駐監視を使わず、GitHub Actions の Runner pilot を手
 ## 仕組みと制限
 
 1. Cloud Run の /github で GitHub の署名を照合し、指定した非公開リポジトリの pilot ジョブを受け付けます。Cloud Tasks には識別子と時刻だけを渡します。別の鍵で /task を認証します。
-2. ジョブIDとイベント種別からタスク名を決め、キューで重複を抑えます。GitHub App で状態、実行元、既定ブランチの最新コミット、実行回数とラベルを検証します。対象は .github/workflows/runner-pilot.yml の workflow_dispatch のみです。
-3. 1ゾーン、同時1台を想定し、キューの配信を直列化します。ジョブごとに同じVM名を使用し、他のVMがあれば再試行します。厳密な分散ロックや課金上限ではありません。同時実行を避けてください。
+2. ジョブIDとイベント種別からタスク名を決め、キューで重複を抑えます。GitHub App で状態、実行元、既定ブランチの最新コミット、実行回数とラベルを検証します。対象は runner-pilot.yml と runner-check.yml の workflow_dispatch のみです。
+3. 1ゾーン、標準1台（設定で2台）を想定し、キューの配信を直列化します。ジョブごとに同じVM名を使用し、上限に達していれば再試行します。厳密な分散ロックや課金上限ではありません。同時実行を避けてください。
 4. 実行開始の通知は任意です。完了時は管理ラベルを確認して削除を要求します。通知欠落や処理障害に備え、VMとブートディスクは30分で自動削除する設定です。常設の回収用Schedulerは不要です。
 
 ## 初回準備
@@ -78,3 +78,11 @@ python3 auto/configure_hook.py --repository-hook --app-id "$APP_ID" --slug "$APP
 ~~~
 
 APP_SLUG は GitHub App の登録URL末尾の名前です。--apply を省くと設定を書き込みません。初回は作成、再実行時は同一URLで workflow_job のみを購読するフックの署名鍵と設定を更新します。対象リポジトリの Settings → Webhooks で ping の HTTP 204 を確認してください。App の購読が False でも問題ありません。リポジトリの配信に installation が含まれない場合は、App の JWT で対象リポジトリのインストールIDを取得します。
+
+## Node.js の並列チェック
+
+信頼する非公開 npm プロジェクトだけで使用します。既定ブランチの .github/workflows/runner-check.yml にルートの runner-check.yml を配置します。npm ci と npm run check が実際に動きます。依存関係を含む任意のビルドコードがVMにアクセスできる点に注意してください。外部PRには使わないでください。
+
+既存の単一リポジトリ版は、実行中のジョブがないときに PROJECT を指定して bash auto/upgrade.sh で更新できます。既存の有効化状態、期限、秘密参照を引き継ぎ、同時起動目標を2台にします。対象の Actions から Runner check を既定ブランチで1回手動実行します。Node 24 と26で個別のラベルと別のVMが使用されます。最大稼働時間は各30分です。待機ジョブが多い場合は再試行切れが起こり得ます。終了後は両VMとディスクの削除を確認してください。
+
+新規配備では MAX_RUNNERS=2 が任意指定です。複数リポジトリを許可する場合は TARGET='owner/one;owner/two' と指定します。GitHub App を各対象にインストールし、リポジトリ方式の場合は configure_hook.py の --repo に1件ずつ渡してください。全対象で同じ管理者、鍵、ネットワーク、起動枠を共有するため、信頼境界が異なる組織では配備を分けてください。対象を除外する前にジョブを終了させます。

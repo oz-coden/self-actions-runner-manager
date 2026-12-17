@@ -26,7 +26,7 @@ test('ignore other repositories and workflow events',()=>{
   assert(!select({...event,action:'waiting'},repo.full_name))
   assert(!select({...event,repository:{...repo,private:false}},repo.full_name))
 })
-async function trial({j=job,r=run,task=t,active=[],vm=null,on=true}={}) {
+async function trial({j=job,r=run,task=t,active=[],vm=null,on=true,limit=1}={}) {
   const writes=[]
   const gh=async (p,method)=>{
     if(method==='POST') {writes.push('jit'); return {encoded_jit_config:'test'}}
@@ -38,7 +38,7 @@ async function trial({j=job,r=run,task=t,active=[],vm=null,on=true}={}) {
     if(m==='POST'||m==='DELETE') writes.push(body||m)
     return p.includes('?')?{items:active}:vm
   }
-  await processJob(task,gh,gce,async()=>'script',on,async name=>writes.push(name))
+  await processJob(task,gh,gce,async()=>'script',on,async name=>writes.push(name),limit)
   return writes
 }
 test('only a current trusted job can create a bounded VM',async()=>{
@@ -93,4 +93,28 @@ test('repository deliveries resolve installation later and retain scope checks',
   assert.equal(select(payload,repo.full_name).install,undefined)
   assert.equal(select(payload,'someone/else'),null)
   assert.equal(select({...event,installation:{id:'invalid'}},repo.full_name),null)
+})
+test('allow distinct private targets and reject prefix or ID substitution',async()=>{
+  const list='other/first;owner/example'
+  assert.equal(select(event,list).target,repo.full_name)
+  assert.equal(select(event,'owner/example-two'),null)
+  assert.deepEqual(await trial({task:{...t,target:'other/first'}}),[])
+  assert.deepEqual(await trial({task:{...t,repoId:999}}),[])
+})
+test('matrix jobs require matching version, run attempt, file and label',async()=>{
+  const r={...run,path:'.github/workflows/runner-check.yml'}
+  for(const version of [24,26]){
+    const j={...job,name:'sarm-node-'+version,labels:['sarm-3-2-node-'+version]}
+    assert(select({...event,workflow_job:j},repo.full_name))
+    assert.equal((await trial({j,r}))[0],'jit')
+    assert.deepEqual(await trial({j}),[])
+    assert.deepEqual(await trial({j:{...j,labels:['sarm-3-2-node-22']},r}),[])
+    assert.deepEqual(await trial({j,r:{...r,run_attempt:3}}),[])
+  }
+})
+test('a second slot requires opt-in and a third is deferred',async()=>{
+  const active=[{name:'other'}]
+  assert.equal((await trial({active,limit:2}))[0],'jit')
+  await assert.rejects(trial({active:[...active,...active],limit:2}),/busy/)
+  await assert.rejects(trial({active,limit:3}),/busy/)
 })
