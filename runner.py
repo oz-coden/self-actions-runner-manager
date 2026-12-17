@@ -14,8 +14,16 @@ def api(route, payload=None):
     args = ['gh', 'api', '--hostname', 'github.com', route]
     if payload is not None:
         args.extend(['--input', '-'])
-    raw = subprocess.check_output(args, text=True,
-                                  input=json.dumps(payload) if payload else None)
+    try:
+        raw = subprocess.check_output(
+            args, text=True, input=json.dumps(payload) if payload is not None else None)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 4:
+            raise SystemExit(
+                'GitHub authentication required. Run: '
+                'gh auth login --hostname github.com --git-protocol https --web'
+            ) from None
+        raise
     return json.loads(raw)
 
 
